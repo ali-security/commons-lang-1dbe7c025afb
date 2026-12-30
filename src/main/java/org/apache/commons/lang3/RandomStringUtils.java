@@ -16,14 +16,20 @@
  */
 package org.apache.commons.lang3;
 
+import java.security.SecureRandom;
 import java.util.Random;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Generates random {@link String}s.
  *
- * <p><b>Caveat: Instances of {@link Random}, upon which the implementation of this
- * class relies, are not cryptographically secure.</b></p>
+ * <p>The methods that do not take a {@link Random} argument use a per-thread
+ * {@link SecureRandom} instance created with {@link SecureRandom#SecureRandom()},
+ * which is a cryptographically strong random number generator. They no longer use
+ * {@link ThreadLocalRandom#current()}, which is NOT cryptographically secure.</p>
+ *
+ * <p>The methods that take a {@link Random} argument use the supplied source of
+ * randomness, which may not be cryptographically secure.</p>
  *
  * <p>RandomStringUtils is intended for simple use cases. For more advanced
  * use cases consider using Apache Commons Text's
@@ -49,8 +55,30 @@ import java.util.concurrent.ThreadLocalRandom;
  */
 public class RandomStringUtils {
 
-    private static ThreadLocalRandom random() {
-        return ThreadLocalRandom.current();
+    private static final ThreadLocal<SecureRandom> RANDOM = ThreadLocal.withInitial(SecureRandom::new);
+
+    private static final char[] ALPHANUMERICAL_CHARS = {
+            'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm',
+            'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+            'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M',
+            'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+            '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'
+    };
+
+    private static final int CACHE_PADDING_BITS = 3;
+
+    private static final int BITS_TO_BYTES_DIVISOR = 5;
+
+    private static final int BASE_CACHE_SIZE_PADDING = 10;
+
+    /**
+     * Gets the cryptographically secure source of randomness of the current thread, used by the
+     * methods of this class and of {@link RandomUtils} that do not take a {@link Random} argument.
+     *
+     * @return the {@link SecureRandom} of the current thread.
+     */
+    static SecureRandom random() {
+        return RANDOM.get();
     }
 
     // Random
@@ -134,7 +162,7 @@ public class RandomStringUtils {
      * <p>This method has exactly the same semantics as
      * {@link #random(int,int,int,boolean,boolean,char[],Random)}, but
      * instead of using an externally supplied source of randomness, it uses
-     * the internal static {@link Random} instance.</p>
+     * the internal per-thread {@link SecureRandom} instance.</p>
      *
      * @param count  the length of random string to create
      * @param start  the position in set of chars to start at
@@ -214,22 +242,86 @@ public class RandomStringUtils {
             throw new IllegalArgumentException("Parameter end (" + end + ") must be greater than start (" + start + ")");
         }
 
-        final int zeroDigitAscii = 48;
-        final int firstLetterAscii = 65;
+        if (end > Character.MAX_CODE_POINT) {
+            // Technically, it should be `Character.MAX_CODE_POINT+1` as `end` is excluded
+            // But the character `Character.MAX_CODE_POINT` is private use, so it would anyway be excluded
+            end = Character.MAX_CODE_POINT;
+        }
 
-        if (chars == null && (numbers && end <= zeroDigitAscii
-                || letters && end <= firstLetterAscii)) {
-            throw new IllegalArgumentException("Parameter end (" + end + ") must be greater then (" + zeroDigitAscii + ") for generating digits " +
-                    "or greater then (" + firstLetterAscii + ") for generating letters.");
+        // Optimizations and tests when chars == null and using ASCII characters (end <= 0x7f)
+        if (chars == null && end <= 0x7f) {
+            final int zeroDigitAscii = 48; // '0'
+            final int lastDigitAscii = 57; // '9'
+            final int firstLetterAscii = 65; // 'A'
+            final int lastLetterAscii = 122; // 'z'
+
+            // Optimize generation of full alphanumerical characters
+            // Normally, we would need to pick a 7-bit integer, since gap = 'z' - '0' + 1 = 75 > 64
+            // In turn, this would make us reject the sampling with probability 1 - 62 / 2^7 > 1 / 2
+            // Instead we can pick directly from the right set of 62 characters, which requires
+            // picking a 6-bit integer and only rejecting with probability 2 / 64 = 1 / 32
+            if (letters && numbers && start <= zeroDigitAscii && end >= lastLetterAscii + 1) {
+                return random(count, 0, 0, false, false, ALPHANUMERICAL_CHARS, random);
+            }
+
+            if (numbers && end <= zeroDigitAscii || letters && end <= firstLetterAscii) {
+                throw new IllegalArgumentException("Parameter end (" + end + ") must be greater then (" + zeroDigitAscii + ") for generating digits " +
+                        "or greater then (" + firstLetterAscii + ") for generating letters.");
+            }
+
+            // Optimize start and end when filtering by letters and/or numbers:
+            // The range provided may be too large since we filter anyway afterward.
+            // Note the use of Math.min/max (as opposed to setting start to '0' for example),
+            // since it is possible the range start/end excludes some of the letters/numbers,
+            // e.g., it is possible that start already is '1' when numbers = true, and start
+            // needs to stay equal to '1' in that case.
+            // Note that because of the above test, we will always have start < end
+            // even after this optimization.
+            if (letters && numbers) {
+                start = Math.max(zeroDigitAscii, start);
+                end = Math.min(lastLetterAscii + 1, end);
+            } else if (numbers) {
+                // just numbers, no letters
+                start = Math.max(zeroDigitAscii, start);
+                end = Math.min(lastDigitAscii + 1, end);
+            } else if (letters) {
+                // just letters, no numbers
+                start = Math.max(firstLetterAscii, start);
+                end = Math.min(lastLetterAscii + 1, end);
+            }
         }
 
         final StringBuilder builder = new StringBuilder(count);
         final int gap = end - start;
+        final int gapBits = Integer.SIZE - Integer.numberOfLeadingZeros(gap);
+        // The size of the cache we use is an heuristic:
+        // about twice the number of bytes required if no rejection
+        // Ideally the cache size depends on multiple factor, including the cost of generating x bytes
+        // of randomness as well as the probability of rejection. It is however not easy to know
+        // those values programmatically for the general case.
+        // Calculate cache size:
+        // 1. Multiply count by bits needed per character (gapBits)
+        // 2. Add padding bits (3) to handle partial bytes
+        // 3. Divide by 5 to convert to bytes (normally this would be by 8, dividing by 5 allows for about 60% extra space)
+        // 4. Add base padding (10) to handle small counts efficiently
+        // 5. Ensure we don't exceed Integer.MAX_VALUE / 5 + 10 to provide a good balance between overflow prevention and
+        //    making the cache extremely large
+        final long desiredCacheSize = ((long) count * gapBits + CACHE_PADDING_BITS) / BITS_TO_BYTES_DIVISOR + BASE_CACHE_SIZE_PADDING;
+        final int cacheSize = (int) Math.min(desiredCacheSize, Integer.MAX_VALUE / BITS_TO_BYTES_DIVISOR + BASE_CACHE_SIZE_PADDING);
+        final CachedRandomBits arb = new CachedRandomBits(cacheSize, random);
 
         while (count-- != 0) {
+            // Generate a random value between start (included) and end (excluded)
+            final int randomValue = arb.nextBits(gapBits) + start;
+            // Rejection sampling if value too large
+            if (randomValue >= end) {
+                count++;
+                continue;
+            }
+
             final int codePoint;
             if (chars == null) {
-                codePoint = random.nextInt(gap) + start;
+                codePoint = randomValue;
 
                 switch (Character.getType(codePoint)) {
                 case Character.UNASSIGNED:
@@ -240,7 +332,7 @@ public class RandomStringUtils {
                 }
 
             } else {
-                codePoint = chars[random.nextInt(gap) + start];
+                codePoint = chars[randomValue];
             }
 
             final int numberOfChars = Character.charCount(codePoint);

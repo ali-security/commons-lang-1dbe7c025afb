@@ -23,7 +23,9 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -32,9 +34,13 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Modifier;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.Random;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Tests {@link org.apache.commons.lang3.RandomStringUtils}.
@@ -42,6 +48,8 @@ import org.junit.jupiter.api.Test;
 public class RandomStringUtilsTest extends AbstractLangTest {
 
     private static final int LOOP_COUNT = 1_000;
+    /** Maximum safe value for count to avoid overflow: (21x + 3) / 5 + 10 < 0x0FFF_FFFF */
+    private static final int MAX_SAFE_COUNT = 63_913_201;
 
     @Test
     public void testConstructor() {
@@ -539,6 +547,117 @@ public class RandomStringUtilsTest extends AbstractLangTest {
         final String result = RandomStringUtils.random(2, start, end, false, false, null, fixedRandom);
         final int c = result.codePointAt(0);
         assertTrue(c >= start && c < end, String.format("Character '%d' not in range [%d,%d).", c, start, end));
+    }
+
+    /**
+     * Test {@code RandomStringUtils.random} works appropriately when chars specified.
+     */
+    @Test
+    void testRandomWithChars() {
+        final char[] digitChars = {'0', '1', '2', '3', '4', '5', '6', '7', '8', '9'};
+
+        String r1, r2, r3;
+
+        r1 = RandomStringUtils.random(50, 0, 0, true, true, digitChars);
+        assertEquals(50, r1.length(), "randomNumeric(50)");
+        for (int i = 0; i < r1.length(); i++) {
+            assertTrue(
+                    Character.isDigit(r1.charAt(i)) && !Character.isLetter(r1.charAt(i)),
+                    "r1 contains numeric");
+        }
+        r2 = RandomStringUtils.randomNumeric(50);
+        assertNotEquals(r1, r2);
+
+        r3 = RandomStringUtils.random(50, 0, 0, true, true, digitChars);
+        assertNotEquals(r1, r3);
+        assertNotEquals(r2, r3);
+    }
+
+    /**
+     * Test {@code RandomStringUtils.random} works appropriately when letters=true
+     * and the range does not only include ASCII letters.
+     * Fails with probability less than 2^-40 (in practice this never happens).
+     */
+    @Test
+    void testNonASCIILetters() {
+        // Check that the following create a string with 10 characters 0x4e00 (a non-ASCII letter)
+        String r1 = RandomStringUtils.random(10, 0x4e00, 0x4e01, true, false);
+        assertEquals(10, r1.length(), "wrong length");
+        for (int i = 0; i < r1.length(); i++) {
+            assertEquals(0x4e00, r1.charAt(i), "characters not all equal to 0x4e00");
+        }
+
+        // Same with both letters=true and numbers=true
+        r1 = RandomStringUtils.random(10, 0x4e00, 0x4e01, true, true);
+        assertEquals(10, r1.length(), "wrong length");
+        for (int i = 0; i < r1.length(); i++) {
+            assertEquals(0x4e00, r1.charAt(i), "characters not all equal to 0x4e00");
+        }
+
+        // Check that at least one letter is not ASCII
+        boolean found = false;
+        r1 = RandomStringUtils.random(40, 'F', 0x3000, true, false);
+        assertEquals(40, r1.length(), "wrong length");
+        for (int i = 0; i < r1.length(); i++) {
+            assertTrue(Character.isLetter(r1.charAt(i)), "characters not all letters");
+            if (r1.charAt(i) > 0x7f) {
+                found = true;
+            }
+        }
+        assertTrue(found, "no non-ASCII letter generated");
+    }
+
+    /**
+     * Test {@code RandomStringUtils.random} works appropriately when numbers=true
+     * and the range does not only include ASCII numbers/digits.
+     * Fails with probability less than 2^-40 (in practice this never happens).
+     */
+    @Test
+    void testNonASCIINumbers() {
+        // Check that the following create a string with 10 characters 0x0660 (a non-ASCII digit)
+        String r1 = RandomStringUtils.random(10, 0x0660, 0x0661, false, true);
+        assertEquals(10, r1.length(), "wrong length");
+        for (int i = 0; i < r1.length(); i++) {
+            assertEquals(0x0660, r1.charAt(i), "characters not all equal to 0x0660");
+        }
+
+        // Same with both letters=true and numbers=true
+        r1 = RandomStringUtils.random(10, 0x0660, 0x0661, true, true);
+        assertEquals(10, r1.length(), "wrong length");
+        for (int i = 0; i < r1.length(); i++) {
+            assertEquals(0x0660, r1.charAt(i), "characters not all equal to 0x0660");
+        }
+
+        // Check that at least one letter is not ASCII
+        boolean found = false;
+        r1 = RandomStringUtils.random(40, 'F', 0x3000, false, true);
+        assertEquals(40, r1.length(), "wrong length");
+        for (int i = 0; i < r1.length(); i++) {
+            assertTrue(Character.isDigit(r1.charAt(i)), "characters not all numbers");
+            if (r1.charAt(i) > 0x7f) {
+                found = true;
+            }
+        }
+        assertTrue(found, "no non-ASCII number generated");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {MAX_SAFE_COUNT, MAX_SAFE_COUNT + 1})
+    @EnabledIfSystemProperty(named = "test.large.heap", matches = "true")
+    public void testHugeStrings(final int expectedLength) {
+        final String hugeString = RandomStringUtils.random(expectedLength);
+        assertEquals(expectedLength, hugeString.length(), "hugeString.length() == expectedLength");
+    }
+
+    /**
+     * Tests that the methods that do not take a {@link Random} argument use a cryptographically secure source of
+     * randomness.
+     */
+    @Test
+    public void testRandomIsSecureRandom() {
+        assertTrue(RandomStringUtils.random() instanceof SecureRandom, "RandomStringUtils.random() is not a SecureRandom");
+        // RandomStringUtils.random() is per-thread
+        assertSame(RandomStringUtils.random(), RandomStringUtils.random());
     }
 }
 
